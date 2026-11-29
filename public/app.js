@@ -213,6 +213,8 @@
       : `<span class="place" role="link" tabindex="0" data-place="${esc(p.href)}">${PIN}<span>${esc(p.label)}</span></span>`;
   };
   const CLIP = `<svg class="clip" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7-7L13 4.5a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.7a1.7 1.7 0 0 1-2.3-2.3l7.1-7.1"/></svg>`;
+  // Plans "Just me" is hiding on a day, so the filter never hides things silently.
+  const hiddenOn = (day) => S.justMe ? Object.values(S.events).filter((e) => occursOn(e, day) && !shows(e)).length : 0;
   const eventsOn = (day) => Object.values(S.events).filter((e) => occursOn(e, day) && shows(e))
     .sort((a, b) => (a.allDay === b.allDay ? (a.start || "").localeCompare(b.start || "") || a.title.localeCompare(b.title) : a.allDay ? -1 : 1));
   const whoColors = (e) => {
@@ -479,14 +481,14 @@
     const cells = Array.from({ length: 42 }, (_, i) => addDays(gridStart, i));
     const rows = parse(cells[35]).getMonth() !== mIdx ? 5 : 6;
     const dayTitle = sel === t ? "Today" : sel === addDays(t, 1) ? "Tomorrow" : sel === addDays(t, -1) ? "Yesterday" : fmt(sel, { weekday: "long" });
-    const list = eventsOn(sel);
+    const list = eventsOn(sel), hidden = hiddenOn(sel);
     const upcoming = Array.from({ length: 7 }, (_, i) => addDays(sel, i + 1)).map((d) => [d, eventsOn(d)]).filter(([, e]) => e.length).slice(0, 3);
     const scrollY = window.scrollY;
     const cell = (d) => {
-      const evs = eventsOn(d), inMonth = parse(d).getMonth() === mIdx;
+      const evs = eventsOn(d), hid = hiddenOn(d), inMonth = parse(d).getMonth() === mIdx;
       const chips = evs.slice(0, 2).map((e) => `<i style="--c:${whoColors(e)[0] || "#9A9AA2"}">${esc(e.title)}</i>`).join("");
       return `<button class="mc ${inMonth ? "" : "other"} ${d === t ? "today" : ""} ${d === sel ? "sel" : ""}" data-day="${d}" aria-label="${esc(fmt(d, { weekday: "long", month: "long", day: "numeric" }))}${evs.length ? `, ${evs.length} plan${evs.length > 1 ? "s" : ""}` : ""}" ${d === sel ? 'aria-current="date"' : ""}>
-        <span class="mn">${parse(d).getDate()}</span><span class="mchips">${chips}${evs.length > 2 ? `<b>+${evs.length - 2}</b>` : ""}</span></button>`;
+        <span class="mn">${parse(d).getDate()}</span><span class="mchips">${chips}${evs.length > 2 || hid ? `<b>+${Math.max(0, evs.length - 2) + hid}</b>` : ""}</span></button>`;
     };
 
     eventCard.placed = false; eventCard.detailPlaced = false;
@@ -508,7 +510,8 @@
       </div>
       <div class="composer-slot">${view.draft && !view.draft.editing ? composerHTML() : `<button class="add-row" data-add><span class="plus" aria-hidden="true">+</span><span>Add something ${sel === t ? "today" : sel === addDays(t, 1) ? "tomorrow" : `on ${esc(fmt(sel, { weekday: "long" }))}`}</span></button>`}</div>
       ${sel === t && myChoresLeft() ? `<button class="chores-nudge" data-tab="chores">${STAR}<span>${myChoresLeft()} chore${myChoresLeft() > 1 ? "s" : ""} left today</span><span aria-hidden="true">›</span></button>` : ""}
-      <div class="events" id="list">${list.length ? list.map(eventCard).join("") : view.draft ? "" : `<div class="empty"><div class="big">Nothing planned</div>Enjoy the quiet.</div>`}</div>
+      <div class="events" id="list">${list.length ? list.map(eventCard).join("") : view.draft || hidden ? "" : `<div class="empty"><div class="big">Nothing planned</div>Enjoy the quiet.</div>`}</div>
+      ${hidden ? `<button class="hidden-note" data-jm="0"><span>${list.length ? "" : "Nothing for you. "}${hidden} plan${hidden > 1 ? "s" : ""} for others hidden by Just me</span><span class="show">Show everyone</span></button>` : ""}
       ${upcoming.length ? `<div class="section-title">Coming up</div>${upcoming.map(([d, evs]) => `<div class="upcoming-day"><h4>${esc(d === addDays(t, 1) ? "Tomorrow" : fmt(d, { weekday: "long", month: "short", day: "numeric" }))}</h4><div class="events">${evs.map((e) => eventCard(e)).join("")}</div></div>`).join("")}` : ""}
     </main>${tabBarHTML()}`;
     bindTabBar();
