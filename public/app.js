@@ -44,7 +44,7 @@
   // ---------- Local state ----------
   const TABLES = ["members", "events", "lists", "items", "chores", "checks"];
   const emptyTables = () => Object.fromEntries(TABLES.map((k) => [k, {}]));
-  const blank = () => ({ code: null, meId: null, name: "", nameUpdatedAt: 0, pinHash: "", pinUpdatedAt: 0, parent: false, justMe: false, push: false, ...emptyTables(), pending: { ...emptyTables(), name: null, pin: null }, ready: false });
+  const blank = () => ({ code: null, meId: null, name: "", nameUpdatedAt: 0, pinHash: "", pinUpdatedAt: 0, parent: false, justMe: false, push: false, pushChanges: true, ...emptyTables(), pending: { ...emptyTables(), name: null, pin: null }, ready: false });
   // Preview only: start everyone on a clean slate once (clears the test families from this device).
   if (DEMO) try {
     if (localStorage.getItem("together.demo.reset") !== "1") {
@@ -141,6 +141,7 @@
     const body = Object.fromEntries(TABLES.map((k) => [k, Object.values(sent[k])]));
     if (sent.name) { body.name = sent.name.name; body.nameUpdatedAt = sent.name.updatedAt; }
     if (sent.pin) { body.pinHash = sent.pin.hash; body.pinUpdatedAt = sent.pin.updatedAt; }
+    body.from = S.meId; // so the right people get a heads-up about these changes
     try {
       const st = await api.sync(S.code, body);
       for (const k of TABLES) for (const [id, it] of Object.entries(sent[k])) if (S.pending[k][id] === it) delete S.pending[k][id];
@@ -915,7 +916,7 @@
       const old = await reg.pushManager.getSubscription();
       if (old) await old.unsubscribe();
       const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uBytes(publicKey) });
-      await req("POST", `/api/families/${S.code}/push`, { memberId: S.meId, subscription: sub.toJSON(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
+      await req("POST", `/api/families/${S.code}/push`, { memberId: S.meId, subscription: sub.toJSON(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone, changes: S.pushChanges !== false });
       S.push = true; save(); toast("Reminders are on");
     } catch { toast("Couldn't turn on reminders. Try again."); }
   }
@@ -925,6 +926,14 @@
       if (sub) { await req("DELETE", `/api/families/${S.code}/push`, { endpoint: sub.endpoint }); await sub.unsubscribe(); }
     } catch {}
     S.push = false; save(); toast("Reminders are off on this phone");
+  }
+  async function setPushChanges(on) {
+    S.pushChanges = on; save();
+    try {
+      const reg = await navigator.serviceWorker.ready; const sub = await reg.pushManager.getSubscription();
+      if (sub) await req("PATCH", `/api/families/${S.code}/push`, { endpoint: sub.endpoint, changes: on });
+      toast(on ? "Heads-ups are on" : "Heads-ups are off");
+    } catch { toast("Couldn't save that. Try again."); }
   }
   async function testPush() {
     try {
@@ -1133,7 +1142,7 @@
       ${m ? `<div class="section-title">You</div>
       <div class="group"><div class="row"><label for="mn">Your name</label><input class="inline-input" id="mn" maxlength="24" value="${esc(m.name)}"></div>
         <div class="mini-swatches" role="group" aria-label="Your color">${COLORS.map((c) => `<button class="swatch" style="background:${c.hex}" aria-label="${c.name}" aria-pressed="${c.hex === m.color}" data-c="${c.hex}"></button>`).join("")}</div></div>` : ""}
-      <div class="section-title">Reminders</div>
+      <div class="section-title">Notifications</div>
       <div class="group" id="rm"></div>
       <div class="section-title">Parent code</div>
       <div class="group" id="pc"></div>
@@ -1171,16 +1180,19 @@
       drawPc();
       const rm = $("#rm", sheet);
       const drawRm = () => {
-        if (S.push) rm.innerHTML = `<div class="row"><span class="row-text">On for this phone.</span></div><div class="row"><button class="pill" data-rm="test">Send a test</button><button class="pill" data-rm="off">Turn off</button></div>`;
+        if (S.push) rm.innerHTML = `<div class="row"><span class="row-text">On for this phone.</span></div>
+          <div class="row"><label for="hu" class="row-text">Heads-up when someone adds, changes or removes your plans, or gives you a chore</label><span class="switch"><input type="checkbox" id="hu" ${S.pushChanges !== false ? "checked" : ""}><span></span></span></div>
+          <div class="row"><button class="pill" data-rm="test">Send a test</button><button class="pill" data-rm="off">Turn off</button></div>`;
         else if (DEMO) rm.innerHTML = `<div class="row"><span class="row-text">Reminders work once Together is installed on your phone.</span></div>`;
         else if (isIOS && !isStandalone()) rm.innerHTML = `<div class="row"><span class="row-text">Add Together to your Home Screen first, then turn reminders on here.</span></div>`;
-        else rm.innerHTML = `<div class="row"><span class="row-text">Get a nudge before plans that have a reminder.</span><button class="pill on" data-rm="on">Turn on</button></div>`;
+        else rm.innerHTML = `<div class="row"><span class="row-text">Get a nudge before plans that have a reminder, and a heads-up when family changes your plans.</span><button class="pill on" data-rm="on">Turn on</button></div>`;
         $$("[data-rm]", rm).forEach((b) => b.onclick = async () => {
           if (b.dataset.rm === "on") await enablePush();
           else if (b.dataset.rm === "off") await disablePush();
           else await testPush();
           drawRm();
         });
+        const hu = $("#hu", rm); if (hu) hu.onchange = () => setPushChanges(hu.checked);
       };
       drawRm();
       $("[data-share]", sheet).onclick = shareInvite;

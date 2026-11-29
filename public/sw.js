@@ -1,5 +1,5 @@
 // Together service worker: app shell offline, API always live.
-const CACHE = "together-v13";
+const CACHE = "together-v14";
 const SHELL = ["/", "/index.html", "/app.css", "/app.js", "/qr.js", "/manifest.webmanifest", "/icons/icon.svg", "/icons/icon-192.png", "/fonts/hand-latin.woff2"];
 
 self.addEventListener("install", (e) => {
@@ -19,7 +19,7 @@ self.addEventListener("fetch", (e) => {
   );
 });
 
-// Reminders
+// Reminders and heads-ups
 self.addEventListener("push", (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch { d = { title: "Together", body: e.data && e.data.text() }; }
