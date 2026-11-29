@@ -581,3 +581,4 @@ button { cursor: pointer; border: 0; background: none; padding: 0; }
 .c-place input { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 16px; color: var(--ink); outline: none; padding: 12px 0; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .place { color: #7FB0FF; } }
 :root[data-theme="dark"] .place { color: #7FB0FF; }
+.row label.row-text { font-weight: 400; padding: 10px 0; }

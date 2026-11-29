@@ -90,7 +90,7 @@ export default {
             }
           }
         }
-        // Reminders: GET push-key, POST push (subscribe), DELETE push, POST push/test
+        // Reminders: GET push-key, POST push (subscribe), PATCH push (heads-ups on/off), DELETE push, POST push/test
         if (parts[3] === "push") {
           if (parts.length === 4 && request.method === "GET") return json(await stub.pushKey());
           const body = await request.json().catch(() => ({}));
@@ -98,6 +98,7 @@ export default {
             const r = await stub.subscribe(body, `https://${url.host}`);
             return r.error ? json(r, 400) : json(r);
           }
+          if (parts.length === 4 && request.method === "PATCH") return json(await stub.setChanges(body.endpoint, body.changes));
           if (parts.length === 4 && request.method === "DELETE") return json(await stub.unsubscribe(body.endpoint));
           if (parts[4] === "test" && request.method === "POST") return json(await stub.testPush(body.endpoint));
         }
@@ -233,7 +234,8 @@ export class Family extends DurableObject {
       changed = true;
     }
 
-    const merge = (table, items, clean, cap) => {
+    const accepted = { events: [], chores: [] };
+    const merge = (table, items, clean, cap, log) => {
       if (!Array.isArray(items)) return;
       for (const raw of items.slice(0, 1000)) {
         const item = clean(raw);
@@ -241,17 +243,18 @@ export class Family extends DurableObject {
         const cur = table[item.id];
         if (!cur && Object.keys(table).length >= cap) continue;
         if (!cur || item.updatedAt > cur.updatedAt) {
+          if (log) log.push([cur ? { ...cur, who: [...(cur.who || [])] } : null, item]);
           table[item.id] = item;
           changed = true;
         }
       }
     };
     merge(s.members, body.members, cleanMember, LIMITS.members);
-    merge(s.events, body.events, cleanEvent, LIMITS.events);
+    merge(s.events, body.events, cleanEvent, LIMITS.events, accepted.events);
     for (const k of ["lists", "items", "chores", "checks"]) s[k] = s[k] || {};
     merge(s.lists, body.lists, cleanList, LIMITS.lists);
     merge(s.items, body.items, cleanItem, LIMITS.items);
-    merge(s.chores, body.chores, cleanChore, LIMITS.chores);
+    merge(s.chores, body.chores, cleanChore, LIMITS.chores, accepted.chores);
     merge(s.checks, body.checks, cleanCheck, LIMITS.checks);
 
     if (changed) {
@@ -267,6 +270,7 @@ export class Family extends DurableObject {
       // One-time tasks: drop their check once the task itself is gone.
       for (const [id, c] of Object.entries(s.checks)) if (c.period === ONCE && !s.chores[c.choreId]) delete s.checks[id];
       await this.save();
+      await this.noteChanges(str(body.from, 40), accepted);
       await this.armReminders();
     }
     return this.view();
@@ -322,10 +326,98 @@ export class Family extends DurableObject {
     if (!subs[sub.endpoint] && Object.keys(subs).length >= LIMITS.subs) return { error: "Too many phones have reminders on." };
     let tz = "UTC";
     try { new Intl.DateTimeFormat("en-US", { timeZone: body.tz }); tz = body.tz; } catch {}
-    subs[sub.endpoint] = { endpoint: sub.endpoint, keys: { p256dh: str(sub.keys.p256dh, 200), auth: str(sub.keys.auth, 100) }, memberId: str(body.memberId, 40), tz, subject };
+    subs[sub.endpoint] = { endpoint: sub.endpoint, keys: { p256dh: str(sub.keys.p256dh, 200), auth: str(sub.keys.auth, 100) }, memberId: str(body.memberId, 40), tz, subject, changes: body.changes !== false };
     await this.ctx.storage.put("subs", subs);
     await this.armReminders();
     return { ok: true };
+  }
+
+  // Heads-ups: turn changes on or off for one phone without re-subscribing.
+  async setChanges(endpoint, on) {
+    const subs = (await this.ctx.storage.get("subs")) || {};
+    if (!subs[endpoint]) return { ok: false };
+    subs[endpoint].changes = !!on;
+    await this.ctx.storage.put("subs", subs);
+    return { ok: true };
+  }
+
+  // ---------- Heads-ups: someone else added, changed or removed your plan ----------
+  // Changes wait about a minute before they go out, so a burst of edits becomes one notification
+  // and an add that's undone right away sends nothing.
+  async noteChanges(from, accepted) {
+    if (!from || (!accepted.events.length && !accepted.chores.length)) return;
+    if (!Object.keys((await this.ctx.storage.get("subs")) || {}).length) return;
+    const pending = (await this.ctx.storage.get("pendingChanges")) || {};
+    const now = Date.now();
+    const yesterday = addDay(new Date(now).toISOString().slice(0, 10), -1);
+    let dirty = false;
+    for (const [cur, e] of accepted.events) {
+      const was = cur && !cur.deleted ? cur : null;
+      const key = `event:${e.id}`;
+      const prev = pending[key];
+      let kind;
+      if (!was && !e.deleted) kind = prev?.kind === "removed" ? null : "added"; // removed then undone: say nothing
+      else if (was && e.deleted) kind = prev?.kind === "added" ? null : "removed";
+      else if (was && !e.deleted) {
+        if (!prev && !eventDiffers(was, e)) continue;
+        kind = prev?.kind === "added" ? "added" : "changed";
+      } else continue; // edits to something already removed
+      // Nobody needs a heads-up about plans that are already over.
+      const last = e.deleted ? was : e;
+      if (kind && last.repeat === "none" && last.date < yesterday && (!was || was.date < yesterday)) kind = null;
+      if (!kind) { if (prev) { delete pending[key]; dirty = true; } continue; }
+      const who = new Set([...(prev?.who || []), ...(was?.who || []), ...e.who]);
+      const everyone = prev?.everyone || !e.who.length || (was && !was.who.length);
+      pending[key] = { kind, id: e.id, from, at: now, who: [...who], everyone, before: prev?.before || (was ? whenText(was) : "") };
+      dirty = true;
+    }
+    for (const [cur, c] of accepted.chores) {
+      const key = `chore:${c.id}`;
+      const assigned = !c.deleted && c.who && c.who !== from && (!cur || cur.deleted || cur.who !== c.who);
+      if (assigned) { pending[key] = { kind: "chore", id: c.id, from, at: now, who: [c.who] }; dirty = true; }
+      else if (pending[key] && (c.deleted || c.who !== pending[key].who[0])) { delete pending[key]; dirty = true; }
+    }
+    if (dirty) await this.ctx.storage.put("pendingChanges", pending);
+  }
+
+  async sendChanges(subs, vapid, now) {
+    const pending = (await this.ctx.storage.get("pendingChanges")) || {};
+    const due = Object.entries(pending).filter(([, p]) => p.at <= now - CHANGE_WAIT);
+    if (!due.length) return false;
+    const s = this.state;
+    let subsChanged = false;
+    for (const [key, p] of due) {
+      delete pending[key];
+      const fromName = s.members[p.from]?.name || "Someone";
+      let msg;
+      if (p.kind === "chore") {
+        const c = s.chores?.[p.id];
+        if (!c || c.deleted) continue;
+        const how = c.freq === "daily" ? "Every day" : c.freq === "weekly" ? `Every ${DAYS[c.day]}` : c.due ? `Due ${whenText({ date: c.due, allDay: true })}` : "Whenever you can";
+        msg = { title: `${fromName} gave you a chore`, body: `${c.title} · ${how}`, tag: key, url: "/?tab=chores" };
+      } else {
+        const e = s.events[p.id];
+        if (!e) continue;
+        const removed = e.deleted;
+        if (removed !== (p.kind === "removed")) continue; // undone since
+        const now2 = whenText(e);
+        const body = p.kind === "removed" ? `${e.title} · was ${p.before || now2}`
+          : p.kind === "changed" && p.before && p.before !== now2 ? `${e.title} · now ${now2}` : `${e.title} · ${now2}`;
+        const verb = p.kind === "added" ? "added" : p.kind === "removed" ? "removed" : "changed";
+        msg = { title: `${fromName} ${verb} a plan`, body, tag: key, url: removed ? "/" : `/?day=${e.date}` };
+        // Re-check who it's for, in case it changed since.
+        if (!e.who.length) p.everyone = true;
+        for (const w of e.who) if (!p.who.includes(w)) p.who.push(w);
+      }
+      for (const sub of Object.values(subs)) {
+        if (sub.changes === false || !sub.memberId || sub.memberId === p.from) continue;
+        if (!(p.everyone || p.who.includes(sub.memberId))) continue;
+        const status = await sendPush(sub, msg, vapid, sub.subject).catch(() => 0);
+        if (status === 404 || status === 410) { delete subs[sub.endpoint]; subsChanged = true; }
+      }
+    }
+    await this.ctx.storage.put("pendingChanges", pending);
+    return subsChanged;
   }
 
   async unsubscribe(endpoint) {
@@ -347,7 +439,8 @@ export class Family extends DurableObject {
   async armReminders() {
     await this.load();
     const subs = (await this.ctx.storage.get("subs")) || {};
-    const anyRemind = this.state && (Object.values(this.state.events).some((e) => !e.deleted && e.remind != null)
+    const pending = (await this.ctx.storage.get("pendingChanges")) || {};
+    const anyRemind = this.state && (Object.keys(pending).length || Object.values(this.state.events).some((e) => !e.deleted && e.remind != null)
       || Object.values(this.state.chores || {}).some((c) => !c.deleted && c.remindAt));
     if (!Object.keys(subs).length || !anyRemind) { await this.ctx.storage.deleteAlarm(); return; }
     if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + 60 * 1000);
@@ -361,7 +454,7 @@ export class Family extends DurableObject {
     const sent = (await this.ctx.storage.get("sent")) || {};
     const vapid = await this.vapid();
     const events = Object.values(this.state.events).filter((e) => !e.deleted && e.remind != null);
-    let subsChanged = false;
+    let subsChanged = await this.sendChanges(subs, vapid, now);
 
     for (const sub of Object.values(subs)) {
       const today = dayIn(now, sub.tz);
@@ -430,6 +523,16 @@ function occursOn(e, day) {
     case "yearly": return a.getUTCDate() === b.getUTCDate() && a.getUTCMonth() === b.getUTCMonth();
     default: return false;
   }
+}
+const CHANGE_WAIT = 45 * 1000;
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const eventDiffers = (a, b) => ["title", "date", "start", "end", "allDay", "where", "repeat"].some((k) => a[k] !== b[k])
+  || [...a.who].sort().join() !== [...b.who].sort().join();
+const clock = (t) => new Date(`2000-01-01T${t}:00Z`).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "UTC" });
+function whenText(e) {
+  const d = new Date(e.date + "T00:00:00Z").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
+  const rep = { daily: ", every day", weekly: ", every week", monthly: ", every month", yearly: ", every year" }[e.repeat] || "";
+  return (e.allDay || !e.start ? d : `${d} at ${clock(e.start)}`) + rep;
 }
 function reminderText(e) {
   const t = e.allDay || !e.start ? "" : new Date(`2000-01-01T${e.start}:00Z`).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "UTC" });

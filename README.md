@@ -51,6 +51,10 @@ Cloudflare's free plan covers a family many times over.
   reminders on once in Family settings. On iPhone this needs Together on the Home Screen (iOS 16.4 or newer).
   Reminders go only to the people in the plan (or everyone for whole-family plans). The server sends them itself,
   with keys it makes on its own, so there's nothing to configure.
+- **Heads-ups:** once notifications are on, a phone also hears when someone else adds, changes (time, day, place,
+  title or who's in it) or removes a plan that includes that person, or gives them a chore. Changes wait about a
+  minute, so a burst of edits becomes one notification and an add that's undone right away sends nothing. Each phone
+  can switch heads-ups off in Family settings and keep its reminders.
 - **Lists:** Groceries and To-do to start, plus any list you add. Anyone can add and tick off items.
 - **Chores and tasks:** every day, every week on a chosen day, or just once (a task with an optional due
   date). Parents assign them to anyone; kids can add tasks for themselves and tick off their own. Streaks
